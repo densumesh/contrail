@@ -4,6 +4,7 @@ var Clay = require('@rebble/clay');
 var clayConfig = require('./config');
 var ics = require('./ics');
 var aeroapi = require('./aeroapi');
+var adb = require('./aerodatabox');
 var timeline = require('./timeline');
 var demo = require('./demo');
 var weather = require('./weather');
@@ -27,6 +28,7 @@ function settings() {
   return {
     icsUrl: s.ICS_URL || '',
     apiKey: (s.API_KEY || '').trim(),
+    adbKey: (s.ADB_KEY || '').trim(),
     extra: s.EXTRA_FLIGHTS || '',
     timelineOn: s.TIMELINE_ON !== false,
     leaveMin: +s.LEAVE_MIN || 120,
@@ -105,16 +107,32 @@ function merge(trip, live) {
   var f = {};
   for (var k in trip) f[k] = trip[k];
   if (live) {
-    for (var j in live) if (live[j] || live[j] === 0) f[j] = live[j];
-    f.live = true;
+    for (var j in live) if (j !== 'scheduleOnly' && (live[j] || live[j] === 0)) f[j] = live[j];
+    // Timetable data from AeroDataBox fills in details but isn't live status.
+    if (!live.scheduleOnly) f.live = true;
   }
   return f;
+}
+
+// FlightAware AeroAPI sees flights from 2 days out; before that, AeroDataBox's
+// timetable fills in the route, terminal, aircraft and destination for weather.
+var AEROAPI_AHEAD = 2 * 24 * HR;
+
+function source(trip, s, now) {
+  var far = trip.depSched - now > AEROAPI_AHEAD;
+  if (far) return s.adbKey ? 'adb' : null;
+  return s.apiKey ? 'aeroapi' : null;
+}
+
+// Timetables barely change: check far-off flights every few days, then daily.
+function scheduleAge(trip, now) {
+  return trip.depSched - now > 7 * 24 * HR ? 3 * 24 * HR : 24 * HR;
 }
 
 function enrich(trips, s, force, cb) {
   var cache = load('contrail-live', {});
   var now = Date.now() / 1000;
-  var out = [], problem = null;
+  var out = [], problems = {};
   var i = 0;
   (function next() {
     if (i >= trips.length) {
@@ -122,23 +140,29 @@ function enrich(trips, s, force, cb) {
       var keep = {};
       out.forEach(function (f) { if (cache[f.id]) keep[f.id] = cache[f.id]; });
       save('contrail-live', keep);
-      return cb(out, problem);
+      return cb(out, problems);
     }
     var trip = trips[i++];
     var c = cache[trip.id];
+    var src = source(trip, s, now);
     var age = c ? now - c.at : Infinity;
-    var limit = force ? 2 * MIN : maxAge(c ? merge(trip, c.data) : trip, now);
-    if (!s.apiKey || problem || age < limit) {
+    // A flight that just came into AeroAPI's range needs live data, not the timetable.
+    if (c && c.src !== src) age = Infinity;
+    var limit = src === 'adb'
+      ? (force ? 30 * MIN : scheduleAge(trip, now))
+      : (force ? 2 * MIN : maxAge(c ? merge(trip, c.data) : trip, now));
+    if (!src || problems[src] || age < limit) {
       out.push(merge(trip, c && c.data));
       return next();
     }
-    aeroapi.lookup(s.apiKey, trip, s.units, function (err, live) {
+    var api = src === 'adb' ? adb : aeroapi;
+    api.lookup(src === 'adb' ? s.adbKey : s.apiKey, trip, s.units, function (err, live) {
       if (err) {
-        console.log('Contrail: live data ' + trip.number + ': ' + err);
-        // Stop asking this round; 'rate' clears on the next sync.
-        if (err === 'key' || err === 'quota' || err === 'rate') problem = err;
+        console.log('Contrail: ' + src + ' ' + trip.number + ': ' + err);
+        // Stop asking this source this round; 'rate' clears on the next sync.
+        if (err === 'key' || err === 'quota' || err === 'rate') problems[src] = err;
       } else {
-        cache[trip.id] = { at: now, data: live };
+        cache[trip.id] = { at: now, data: live, src: src };
       }
       out.push(merge(trip, err ? (c && c.data) : live));
       next();
@@ -152,7 +176,7 @@ var busy = false, again = false, lastFlights = [];
 
 function gatherTrips(s, cb) {
   if (s.demo) return cb(null, demo());
-  var extras = s.apiKey ? ics.parseExtra(s.extra) : [];
+  var extras = (s.apiKey || s.adbKey) ? ics.parseExtra(s.extra) : [];
   if (!s.icsUrl) return cb(extras.length ? null : 'nolink', extras);
   ics.fetchTrips(s.icsUrl, function (err, trips) {
     cb(err, (trips || []).concat(extras));
@@ -190,8 +214,11 @@ function sync(force) {
     var deliver = function (flights, problem) {
       lastFlights = flights;
       sendFlights(flights);
-      if (problem === 'key') toast('Live data key was rejected');
-      else if (problem === 'quota') toast('Monthly AeroAPI budget used');
+      problem = problem || {};
+      if (problem.aeroapi === 'key') toast('FlightAware key was rejected');
+      else if (problem.adb === 'key') toast('AeroDataBox key was rejected');
+      else if (problem.aeroapi === 'quota') toast('Monthly AeroAPI budget used');
+      else if (problem.adb === 'quota') toast('AeroDataBox monthly limit used');
       if (s.timelineOn && !s.demo) {
         timeline.sync(flights, s, false, function (e) { if (e) console.log('Contrail: ' + e); });
       }
@@ -253,7 +280,8 @@ Pebble.addEventListener('webviewclosed', function (e) {
   save('contrail-settings', s);
   var now = settings();
   // A new calendar or key means cached live data may not match any more.
-  if (prev.icsUrl !== now.icsUrl || prev.apiKey !== now.apiKey || prev.units !== now.units) {
+  if (prev.icsUrl !== now.icsUrl || prev.apiKey !== now.apiKey || prev.adbKey !== now.adbKey ||
+      prev.units !== now.units) {
     save('contrail-live', {});
   }
   sync(true);

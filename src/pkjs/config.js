@@ -51,6 +51,15 @@ module.exports = [
         attributes: { placeholder: 'Paste your key', autocapitalize: 'off', autocorrect: 'off' }
       },
       {
+        type: 'input',
+        messageKey: 'ADB_KEY',
+        label: 'AeroDataBox key (optional)',
+        description: 'FlightAware only sees flights 2 days ahead. With a free AeroDataBox key from ' +
+          'rapidapi.com/aedbx-aedbx/api/aerodatabox, flights further out get their terminal, aircraft ' +
+          'and destination weather early. Contrail keeps within its free 400 units a month.',
+        attributes: { placeholder: 'Paste your RapidAPI key', autocapitalize: 'off', autocorrect: 'off' }
+      },
+      {
         type: 'select',
         messageKey: 'UNITS',
         label: 'Distance',

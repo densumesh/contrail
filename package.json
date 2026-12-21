@@ -60,6 +60,7 @@
       "CITY",
       "ICS_URL",
       "API_KEY",
+      "ADB_KEY",
       "EXTRA_FLIGHTS",
       "TIMELINE_ON",
       "LEAVE_MIN",
