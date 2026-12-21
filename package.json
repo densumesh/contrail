@@ -1,0 +1,68 @@
+{
+  "name": "contrail",
+  "author": "densumesh",
+  "version": "1.0.0",
+  "keywords": ["pebble-app", "flights", "travel"],
+  "private": true,
+  "dependencies": {
+    "@rebble/clay": "^1.1.0"
+  },
+  "pebble": {
+    "displayName": "Contrail",
+    "uuid": "9f40e9c7-502f-4224-9c2b-26d166393a2e",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "basalt",
+      "chalk",
+      "diorite",
+      "emery",
+      "flint",
+      "gabbro"
+    ],
+    "capabilities": ["configurable"],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [
+      "CMD",
+      "IDX",
+      "COUNT",
+      "SYNC_TIME",
+      "MSG",
+      "FL_ID",
+      "NUMBER",
+      "ORIG",
+      "DEST",
+      "DEP_SCHED",
+      "DEP_EST",
+      "ARR_SCHED",
+      "ARR_EST",
+      "DEP_TERM",
+      "DEP_GATE",
+      "ARR_TERM",
+      "ARR_GATE",
+      "BELT",
+      "STATUS",
+      "AIRCRAFT",
+      "REG",
+      "SEAT",
+      "DISTANCE",
+      "WX_TEMP",
+      "WX_ICON",
+      "WX_DAY",
+      "CITY",
+      "ICS_URL",
+      "API_KEY",
+      "EXTRA_FLIGHTS",
+      "TIMELINE_ON",
+      "LEAVE_MIN",
+      "UNITS",
+      "DEMO",
+      "UNHIDE"
+    ],
+    "resources": {
+      "media": []
+    }
+  }
+}
