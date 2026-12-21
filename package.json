@@ -2,7 +2,11 @@
   "name": "contrail",
   "author": "densumesh",
   "version": "1.0.0",
-  "keywords": ["pebble-app", "flights", "travel"],
+  "keywords": [
+    "pebble-app",
+    "flights",
+    "travel"
+  ],
   "private": true,
   "dependencies": {
     "@rebble/clay": "^1.1.0"
@@ -20,7 +24,9 @@
       "flint",
       "gabbro"
     ],
-    "capabilities": ["configurable"],
+    "capabilities": [
+      "configurable"
+    ],
     "watchapp": {
       "watchface": false
     },
@@ -64,5 +70,8 @@
     "resources": {
       "media": []
     }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
   }
 }

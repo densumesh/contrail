@@ -2,7 +2,7 @@
 
 var API = 'https://timeline-api.rebble.io/v1/user/pins/';
 var ICON = 'system://images/SCHEDULED_FLIGHT';
-var ST = require('./aerodatabox').ST;
+var ST = require('./aeroapi').ST;
 
 var token = null;
 

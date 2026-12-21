@@ -3,7 +3,7 @@
 var Clay = require('@rebble/clay');
 var clayConfig = require('./config');
 var ics = require('./ics');
-var adb = require('./aerodatabox');
+var aeroapi = require('./aeroapi');
 var timeline = require('./timeline');
 var demo = require('./demo');
 var weather = require('./weather');
@@ -128,14 +128,15 @@ function enrich(trips, s, force, cb) {
     var c = cache[trip.id];
     var age = c ? now - c.at : Infinity;
     var limit = force ? 2 * MIN : maxAge(c ? merge(trip, c.data) : trip, now);
-    if (!s.apiKey || problem === 'key' || problem === 'quota' || age < limit) {
+    if (!s.apiKey || problem || age < limit) {
       out.push(merge(trip, c && c.data));
       return next();
     }
-    adb.lookup(s.apiKey, trip, s.units, function (err, live) {
+    aeroapi.lookup(s.apiKey, trip, s.units, function (err, live) {
       if (err) {
         console.log('Contrail: live data ' + trip.number + ': ' + err);
-        if (err === 'key' || err === 'quota') problem = err;
+        // Stop asking this round; 'rate' clears on the next sync.
+        if (err === 'key' || err === 'quota' || err === 'rate') problem = err;
       } else {
         cache[trip.id] = { at: now, data: live };
       }
@@ -190,7 +191,7 @@ function sync(force) {
       lastFlights = flights;
       sendFlights(flights);
       if (problem === 'key') toast('Live data key was rejected');
-      else if (problem === 'quota') toast('Live data limit reached');
+      else if (problem === 'quota') toast('Monthly AeroAPI budget used');
       if (s.timelineOn && !s.demo) {
         timeline.sync(flights, s, false, function (e) { if (e) console.log('Contrail: ' + e); });
       }

@@ -2,6 +2,8 @@
 #include <pebble.h>
 
 #define MAX_FLIGHTS 8
+#define BOARDING_LEAD (40 * 60)    // estimated boarding: this long before departure
+#define DELAY_THRESHOLD (10 * 60)  // later than this counts as delayed
 
 // Commands shared with src/pkjs/index.js (keep in sync).
 enum {

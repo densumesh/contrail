@@ -1,7 +1,12 @@
 // Reads Flighty's Calendar Export (an .ics feed) and turns each event into a trip.
 
+// Flighty wraps the route arrow in zero-width spaces ("PHX\u200B→\u200BSFO"), which
+// \s doesn't match, so drop invisible format characters before parsing.
+var INVISIBLE_RE = /[\u200B-\u200D\u2060\uFEFF]/g;
+
 function unescapeText(v) {
-  return v.replace(/\\n/gi, '\n').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\');
+  return v.replace(INVISIBLE_RE, '')
+    .replace(/\\n/gi, '\n').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\');
 }
 
 function parseEvents(text) {

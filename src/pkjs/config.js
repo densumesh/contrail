@@ -40,13 +40,14 @@ module.exports = [
       {
         type: 'text',
         defaultValue:
-          'Gates, delays, baggage belts and aircraft come from AeroDataBox. Get a free key at ' +
-          'rapidapi.com/aedbx-aedbx/api/aerodatabox and paste it here. Without a key you\'ll see Flighty\'s scheduled times only.'
+          'Gates, delays, baggage claim and aircraft come from FlightAware AeroAPI. Sign up for the free ' +
+          'Personal tier at flightaware.com/aeroapi, create a key and paste it here. Contrail stops at $4.50 ' +
+          'of queries a month, inside FlightAware\'s $5 free credit. Without a key you\'ll see Flighty\'s scheduled times only.'
       },
       {
         type: 'input',
         messageKey: 'API_KEY',
-        label: 'AeroDataBox key (RapidAPI)',
+        label: 'FlightAware AeroAPI key',
         attributes: { placeholder: 'Paste your key', autocapitalize: 'off', autocorrect: 'off' }
       },
       {

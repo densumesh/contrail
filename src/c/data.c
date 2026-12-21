@@ -5,8 +5,6 @@
 #define PKEY_MSG 3
 #define PKEY_FLIGHT_BASE 10
 
-#define BOARDING_LEAD (40 * 60)
-#define DELAY_THRESHOLD (10 * 60)
 
 Flight g_flights[MAX_FLIGHTS];
 int g_count;

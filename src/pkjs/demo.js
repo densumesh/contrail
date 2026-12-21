@@ -1,5 +1,5 @@
 // Sample flights relative to now, for trying the app without a calendar.
-var ST = require('./aerodatabox').ST;
+var ST = require('./aeroapi').ST;
 
 module.exports = function () {
   var now = Math.floor(Date.now() / 1000);

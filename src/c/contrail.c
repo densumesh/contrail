@@ -1,7 +1,7 @@
 // Contrail: your Flighty trips on a Pebble.
 //
-// Window stack:  list (root)  ->  glance (next flight)  ->  details (3 pages)
-//                long-press Select anywhere opens the actions menu.
+// Window stack:  Trips (root)  ->  flight (4 pages: Overview, Departure, Arrival, Aircraft)
+//                Select in a flight opens the actions menu; Back returns to Trips.
 
 #include <pebble.h>
 #include "data.h"
@@ -13,15 +13,16 @@
 #define TOUCH_SUPPORTED 0
 #endif
 
-static Window *s_list_win, *s_glance_win, *s_detail_win, *s_action_win;
-static MenuLayer *s_list_menu, *s_action_menu;
-static Layer *s_glance_layer, *s_detail_layer;
-static int s_cur;           // flight shown in glance/details
-static char s_cur_id[24];   // keeps the selection across re-syncs
-static int s_page;          // details page 0..2
-static AppTimer *s_toast_timer;
+#define PAGES 4
+#define STALE_AFTER (15 * 60)
 
-#define DETAIL_PAGES 3
+static Window *s_list_win, *s_flight_win, *s_action_win;
+static MenuLayer *s_list_menu, *s_action_menu;
+static Layer *s_empty_layer, *s_flight_layer;
+static int s_cur;          // flight shown in the flight window
+static char s_cur_id[24];  // keeps the selection across re-syncs
+static int s_page;
+static AppTimer *s_toast_timer;
 
 static Flight *cur_flight(void) {
   if (g_count == 0) return NULL;
@@ -37,9 +38,15 @@ static void set_cur(int i) {
 }
 
 static void redraw_all(void) {
-  if (s_glance_layer) layer_mark_dirty(s_glance_layer);
-  if (s_detail_layer) layer_mark_dirty(s_detail_layer);
-  if (s_list_menu) menu_layer_reload_data(s_list_menu);
+  if (s_flight_layer) layer_mark_dirty(s_flight_layer);
+  if (s_empty_layer) {
+    layer_set_hidden(s_empty_layer, g_count > 0);
+    layer_mark_dirty(s_empty_layer);
+  }
+  if (s_list_menu) {
+    layer_set_hidden(menu_layer_get_layer(s_list_menu), g_count == 0);
+    menu_layer_reload_data(s_list_menu);
+  }
   if (s_action_menu) menu_layer_reload_data(s_action_menu);
 }
 
@@ -64,445 +71,358 @@ static void on_data_changed(void) {
 }
 
 static void open_actions(void);
-static void open_details(void);
 
-// ---- shared text helpers ----------------------------------------------------------
+// ---- band wipe ------------------------------------------------------------------
+// When a flight opens or the page changes, the new band colour wipes across the old.
 
-static void place(char *buf, size_t n, const char *code, const char *term, const char *gate) {
-  char t[8] = "";
-  if (term[0]) snprintf(t, sizeof(t), (term[0] == 'T' || strlen(term) > 2) ? " %s" : " T%s", term);
-  if (gate[0]) snprintf(buf, n, "%s%s · %s", code, t, gate);
-  else snprintf(buf, n, "%s%s", code, t);
+static Animation *s_wipe_anim;
+static int32_t s_wipe = ANIMATION_NORMALIZED_MAX;
+static GColor s_prev_band;
+static GColor s_last_band;
+
+static void wipe_update(Animation *a, const AnimationProgress p) {
+  s_wipe = p;
+  if (s_flight_layer) layer_mark_dirty(s_flight_layer);
 }
 
-static void day_label(time_t t, time_t now, char *buf, size_t n) {
-  struct tm a = *localtime(&t);
-  struct tm b = *localtime(&now);
-  int diff = (a.tm_year - b.tm_year) * 366 + (a.tm_yday - b.tm_yday);
-  if (diff == 0) snprintf(buf, n, "Today");
-  else if (diff == 1) snprintf(buf, n, "Tomorrow");
-  else if (diff == -1) snprintf(buf, n, "Yesterday");
-  else strftime(buf, n, "%b %e", &a);
+static void wipe_teardown(Animation *a) {
+  s_wipe_anim = NULL;
+  s_wipe = ANIMATION_NORMALIZED_MAX;
+  if (s_flight_layer) layer_mark_dirty(s_flight_layer);
 }
 
-// ---- animations ------------------------------------------------------------------
-// Short on purpose: the ring sweeps in, glance text settles into place, and detail
-// pages slide sideways. Each is a few hundred ms so the display never feels laggy.
-
-static Animation *s_sweep_anim;
-static AnimationProgress s_sweep = ANIMATION_NORMALIZED_MAX;
-static int s_sweep_dir;  // -1/1 when stepping between flights, 0 on open
-static PropertyAnimation *s_slide;
-
-static void sweep_update(Animation *a, const AnimationProgress p) {
-  s_sweep = p;
-  if (s_glance_layer) layer_mark_dirty(s_glance_layer);
-}
-
-static void sweep_teardown(Animation *a) {
-  s_sweep_anim = NULL;
-  s_sweep = ANIMATION_NORMALIZED_MAX;
-  if (s_glance_layer) layer_mark_dirty(s_glance_layer);
-}
-
-static const AnimationImplementation s_sweep_impl = {
-  .update = sweep_update,
-  .teardown = sweep_teardown,
+static const AnimationImplementation s_wipe_impl = {
+  .update = wipe_update,
+  .teardown = wipe_teardown,
 };
 
-static void start_sweep(int dir) {
-  if (s_sweep_anim) animation_unschedule(s_sweep_anim);
-  s_sweep_dir = dir;
-  s_sweep = 0;
-  s_sweep_anim = animation_create();
-  animation_set_duration(s_sweep_anim, 450);
-  animation_set_curve(s_sweep_anim, AnimationCurveEaseOut);
-  animation_set_implementation(s_sweep_anim, &s_sweep_impl);
-  animation_schedule(s_sweep_anim);
+static void start_wipe(GColor from) {
+  if (s_wipe_anim) animation_unschedule(s_wipe_anim);
+  s_prev_band = from;
+  s_wipe = 0;
+  s_wipe_anim = animation_create();
+  animation_set_duration(s_wipe_anim, 260);
+  animation_set_curve(s_wipe_anim, AnimationCurveEaseOut);
+  animation_set_implementation(s_wipe_anim, &s_wipe_impl);
+  animation_schedule(s_wipe_anim);
 }
 
-static void stop_sweep(void) {
-  if (s_sweep_anim) animation_unschedule(s_sweep_anim);
+// ---- flight pages ---------------------------------------------------------------
+
+typedef struct {
+  GContext *ctx;
+  const Theme *t;
+  Band band;
+} Page;
+
+static GColor dim_text(void) { return PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack); }
+
+// Band with page dots and three lines: label, headline (a route or a word), detail.
+static void header(Page *p, int h, const char *top, const char *orig, const char *dest,
+                   const char *head, const char *bot) {
+  const Theme *t = p->t;
+  bool large = t->w >= 200;
+  s_last_band = p->band.bg;
+  draw_band(p->ctx, t, Y(t, h), p->band.bg, s_prev_band, s_wipe);
+  draw_dots(p->ctx, t, Y(t, 14), PAGES, s_page, p->band.fg, p->band.dim);
+  draw_text(p->ctx, t, top, t->small, Y(t, 22), 22, p->band.fg);
+  if (orig) draw_route(p->ctx, t, orig, dest, t->large, Y(t, 38), large ? 34 : 28, p->band.fg);
+  else draw_text(p->ctx, t, head, t->large, Y(t, 38), large ? 34 : 28, p->band.fg);
+  draw_text(p->ctx, t, bot, t->small, Y(t, h - 28), 22, p->band.fg);
 }
 
-static void slide_stopped(Animation *a, bool finished, void *ctx) {
-  s_slide = NULL;
-}
-
-static void stop_slide(void) {
-  if (s_slide) animation_unschedule(property_animation_get_animation(s_slide));
-}
-
-static void start_slide(int dir) {
-  stop_slide();
-  GRect to = layer_get_bounds(window_get_root_layer(s_detail_win));
-  GRect from = to;
-  from.origin.x = dir * to.size.w / 2;
-  s_slide = property_animation_create_layer_frame(s_detail_layer, &from, &to);
-  Animation *a = property_animation_get_animation(s_slide);
-  animation_set_duration(a, 220);
-  animation_set_curve(a, AnimationCurveEaseOut);
-  animation_set_handlers(a, (AnimationHandlers){.stopped = slide_stopped}, NULL);
-  animation_schedule(a);
-}
-
-// ---- glance window -------------------------------------------------------------
-
-static void draw_empty(GContext *ctx, const Theme *t, GRect b) {
-  draw_ring(ctx, b, 0, GColorLightGray, false);
-  draw_hero_plane(ctx, t, ty(t, -84));
-  graphics_context_set_text_color(ctx, GColorBlack);
-  draw_text_c(ctx, t, "Contrail", t->big, ty(t, -58), 34);
-  const char *msg = g_syncing ? "Syncing flights..."
-                    : g_message[0] ? g_message
-                                   : "No upcoming flights";
-  draw_text_c(ctx, t, msg, t->small_bold, ty(t, -16), 44);
-  if (!g_syncing && !g_message[0]) {
-    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
-    draw_text_c(ctx, t, "Hold Select to refresh", t->small, ty(t, 30), 44);
-  }
-}
-
-static void glance_update(Layer *layer, GContext *ctx) {
-  GRect b = layer_get_bounds(layer);
-  Theme t = theme_for(b);
-  time_t now = time(NULL);
-  graphics_context_set_fill_color(ctx, GColorWhite);
-  graphics_fill_rect(ctx, b, 0, GCornerNone);
-
-  Flight *f = cur_flight();
-  if (!f) {
-    draw_empty(ctx, &t, b);
-    return;
-  }
-  FlightStatus st = flight_status(f, now);
+static void page_overview(Page *p, Flight *f, FlightStatus st, time_t now) {
+  const Theme *t = p->t;
   time_t dep = flight_dep(f), arr = flight_arr(f);
-  bool airborne = st == ST_DEPARTED;
-  bool done = st == ST_LANDED || st == ST_CANCELLED || st == ST_DIVERTED;
+  char top[32], sub[40], a[16], b[16], label[20], big[12];
 
-  // Ring: countdown over the last 24h before departure, then flight progress.
-  int32_t pm;
-  if (airborne) pm = arr > dep ? (int32_t)((now - dep) * 1000 / (arr - dep)) : 0;
-  else if (done) pm = 1000;
-  else pm = 1000 - (int32_t)((dep - now) * 1000 / (24 * 3600));
-  if (pm < 0) pm = 0;
-  if (pm > 1000) pm = 1000;
-  pm = pm * s_sweep / ANIMATION_NORMALIZED_MAX;
-  draw_ring(ctx, b, pm, status_color(st), !done);
-
-  // While stepping between flights, the text settles in from the direction of travel.
-  int o = s_sweep_dir * 24 * (ANIMATION_NORMALIZED_MAX - s_sweep) / ANIMATION_NORMALIZED_MAX;
-
-  draw_hero_plane(ctx, &t, ty(&t, -84) + o);
-  draw_route(ctx, f->orig, f->dest, t.big, t.c.x, ty(&t, -60) + o, 34, GColorBlack);
-
-  char main[40], sub[48], a[20];
-  switch (st) {
-    case ST_UNKNOWN:
-    case ST_SCHEDULED:
-    case ST_DELAYED: {
-      int32_t to_dep = dep - now;
-      if (to_dep > 24 * 3600 || to_dep <= 40 * 60) {
-        fmt_duration(to_dep, a, sizeof(a));
-        snprintf(main, sizeof(main), "Departs in %s", a);
-      } else {
-        fmt_duration(to_dep - 40 * 60, a, sizeof(a));
-        snprintf(main, sizeof(main), "Boards in %s", a);
-      }
-      if (f->dep_gate[0]) {
-        snprintf(sub, sizeof(sub), "%s · Gate %s", f->number, f->dep_gate);
-      } else {
-        fmt_time(dep, now, a, sizeof(a));
-        snprintf(sub, sizeof(sub), "%s · %s", f->number, a);
-      }
-      break;
-    }
-    case ST_BOARDING:
-      fmt_duration(dep - now, a, sizeof(a));
-      snprintf(main, sizeof(main), dep > now ? "Departs in %s" : "Departing", a);
-      if (f->dep_gate[0]) snprintf(sub, sizeof(sub), "%s · Gate %s", f->number, f->dep_gate);
-      else snprintf(sub, sizeof(sub), "%s · Boarding", f->number);
-      break;
-    case ST_DEPARTED:
-      fmt_duration(arr - now, a, sizeof(a));
-      snprintf(main, sizeof(main), "%s left", a);
-      fmt_time(arr, now, a, sizeof(a));
-      snprintf(sub, sizeof(sub), "%s · Lands %s", f->number, a);
-      break;
-    case ST_LANDED:
-      fmt_time(arr, now, a, sizeof(a));
-      snprintf(main, sizeof(main), "Landed %s", a);
-      if (f->belt[0]) snprintf(sub, sizeof(sub), "%s · Belt %s", f->dest, f->belt);
-      else place(sub, sizeof(sub), f->dest, f->arr_term, f->arr_gate);
-      break;
-    default:
-      snprintf(main, sizeof(main), "%s", status_label(st));
-      snprintf(sub, sizeof(sub), "%s · Check with airline", f->number);
-      break;
-  }
-  if (g_toast_until > now) snprintf(sub, sizeof(sub), "%s", g_toast);
-  else if (g_syncing) snprintf(sub, sizeof(sub), "Syncing...");
-  graphics_context_set_text_color(ctx, GColorBlack);
-  draw_text_c(ctx, &t, main, t.main, ty(&t, -26) + o, 30);
-  graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
-  draw_text_c(ctx, &t, sub, t.small, ty(&t, 4) + o, 24);
-
-  char pill[40];
+  // Band: status, route, flight number with the gate that matters now.
   if (st == ST_DELAYED) {
     fmt_duration(f->dep_est - f->dep_sched, a, sizeof(a));
-    snprintf(pill, sizeof(pill), "Delayed %s", a);
+    snprintf(top, sizeof(top), "Delayed %s", a);
   } else {
-    snprintf(pill, sizeof(pill), "%s", status_label(st));
+    snprintf(top, sizeof(top), "%s", status_label(st));
   }
-  draw_pill(ctx, &t, pill, ty(&t, 32) + o, status_color(st), status_text_color(st));
-  draw_weather_line(ctx, &t, f, ty(&t, 62) + o, false);
-  draw_page_dots(ctx, &t, ty(&t, 98), g_count, s_cur);
-}
+  if (st == ST_DEPARTED && f->arr_gate[0]) {
+    snprintf(sub, sizeof(sub), "%s \xc2\xb7 Gate %s", f->number, f->arr_gate);
+  } else if (st == ST_LANDED && f->belt[0]) {
+    snprintf(sub, sizeof(sub), "%s \xc2\xb7 Belt %s", f->number, f->belt);
+  } else if (st != ST_DEPARTED && st != ST_LANDED && f->dep_gate[0]) {
+    snprintf(sub, sizeof(sub), "%s \xc2\xb7 Gate %s", f->number, f->dep_gate);
+  } else {
+    day_label(f->dep_sched, now, a, sizeof(a));
+    snprintf(sub, sizeof(sub), "%s \xc2\xb7 %s", f->number, a);
+  }
+  header(p, 104, top, f->orig, f->dest, NULL, sub);
 
-static void glance_step(int dir) {
-  if (g_count == 0) return;
-  int n = s_cur + dir;
-  if (n < 0 || n >= g_count) {
-    vibes_short_pulse();  // end of list
+  if (st == ST_CANCELLED || st == ST_DIVERTED) {
+    draw_text(p->ctx, t, "Check with your airline", t->medium, Y(t, 150), 60, GColorBlack);
     return;
   }
-  set_cur(n);
-  start_sweep(dir);
+
+  // Track with the endpoint times.
+  int pct = 0;
+  if (st == ST_LANDED) pct = 100;
+  else if (st == ST_DEPARTED && arr > dep) pct = (int)((now - dep) * 100 / (arr - dep));
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  draw_track(p->ctx, t, Y(t, 124), pct, accent_for_status(st));
+  fmt_clock(dep, a, sizeof(a), true);
+  fmt_clock(arr, b, sizeof(b), true);
+  draw_text_in(p->ctx, a, t->small_bold, GRect(X(t, 56) - 40, Y(t, 134), 80, 22),
+               GTextAlignmentCenter, GColorBlack);
+  draw_text_in(p->ctx, b, t->small_bold, GRect(X(t, 204) - 40, Y(t, 134), 80, 22),
+               GTextAlignmentCenter, GColorBlack);
+
+  // The countdown that matters now.
+  int32_t to_dep = dep - now;
+  if (st == ST_LANDED) {
+    snprintf(label, sizeof(label), "Landed at");
+    fmt_clock(arr, big, sizeof(big), false);
+  } else if (st == ST_DEPARTED) {
+    snprintf(label, sizeof(label), "Lands in");
+    fmt_hm(arr - now, big, sizeof(big));
+  } else if (to_dep >= 24 * 3600) {
+    snprintf(label, sizeof(label), "Days to go");
+    snprintf(big, sizeof(big), "%d", (int)(to_dep / (24 * 3600)));
+  } else if (to_dep > BOARDING_LEAD && st != ST_BOARDING) {
+    snprintf(label, sizeof(label), "Boards in");
+    fmt_hm(to_dep - BOARDING_LEAD, big, sizeof(big));
+  } else {
+    snprintf(label, sizeof(label), "Departs in");
+    fmt_hm(to_dep, big, sizeof(big));
+  }
+  draw_text(p->ctx, t, label, t->small, Y(t, 154), 22, dim_text());
+  draw_big(p->ctx, t, big, Y(t, 170), GColorBlack);
+
+  // Bottom line: a toast, sync progress, stale data, or the weather.
+  char line[48] = "";
+  if (g_toast_until > now) {
+    snprintf(line, sizeof(line), "%s", g_toast);
+  } else if (g_syncing) {
+    snprintf(line, sizeof(line), "Syncing\xe2\x80\xa6");
+  } else if (f->live && st != ST_LANDED && g_sync_time && now - g_sync_time > STALE_AFTER) {
+    int32_t m = (now - g_sync_time) / 60;
+    if (m < 60) snprintf(line, sizeof(line), "Updated %dm ago", (int)m);
+    else snprintf(line, sizeof(line), "Updated %dh ago", (int)(m / 60));
+  }
+  if (line[0]) draw_text(p->ctx, t, line, t->small, Y(t, 218), 22, dim_text());
+  else draw_weather_line(p->ctx, t, f, Y(t, 218));
 }
 
-static void glance_up(ClickRecognizerRef r, void *ctx) { glance_step(-1); }
-static void glance_down(ClickRecognizerRef r, void *ctx) { glance_step(1); }
-static void glance_select(ClickRecognizerRef r, void *ctx) { open_details(); }
-static void long_select(ClickRecognizerRef r, void *ctx) { open_actions(); }
-
-static void glance_clicks(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_UP, glance_up);
-  window_single_click_subscribe(BUTTON_ID_DOWN, glance_down);
-  window_single_click_subscribe(BUTTON_ID_SELECT, glance_select);
-  window_long_click_subscribe(BUTTON_ID_SELECT, 500, long_select, NULL);
+// Body of the Departure / Arrival / Aircraft pages: a big value with a caption, then
+// up to two label/value rows.
+static void detail_body(Page *p, const char *big, GColor big_c, const char *caption,
+                        const char *l1, const char *v1, const char *l2, const char *v2) {
+  const Theme *t = p->t;
+  draw_big(p->ctx, t, big, Y(t, 104), big_c);
+  draw_text(p->ctx, t, caption, t->small, Y(t, 150), 22, dim_text());
+  draw_hairline(p->ctx, t, Y(t, 178), 18);
+  if (l1) draw_row(p->ctx, t, Y(t, 182), 20, l1, v1);
+  if (l2) {
+    draw_hairline(p->ctx, t, Y(t, 213), 16);
+    draw_row(p->ctx, t, Y(t, 216), 14, l2, v2);
+  }
 }
 
-// ---- details window ------------------------------------------------------------
+static void was_caption(time_t sched, time_t est, bool live, char *buf, size_t n) {
+  char a[12];
+  if (est && (est - sched) / 60 != 0) {
+    fmt_clock(sched, a, sizeof(a), true);
+    snprintf(buf, n, "was %s", a);
+  } else {
+    snprintf(buf, n, live ? "On time" : "Scheduled");
+  }
+}
 
-static void time_pill(time_t sched, time_t est, char *buf, size_t n, GColor *bg, GColor *fg) {
-  time_t now = time(NULL);
-  char a[16];
-  if (!est) {
-    snprintf(buf, n, "No live data");
-    *bg = status_color(ST_UNKNOWN);
-    *fg = status_text_color(ST_UNKNOWN);
+static void term_line(const char *term, char *buf, size_t n, const char *fallback) {
+  if (!term[0]) snprintf(buf, n, "%s", fallback);
+  else if (term[0] == 'T' || strlen(term) > 2) snprintf(buf, n, "%s", term);
+  else snprintf(buf, n, "Terminal %s", term);
+}
+
+#define DASH "\xe2\x80\x94"
+
+static void page_departure(Page *p, Flight *f, FlightStatus st, time_t now) {
+  char sub[24], day[16], big[12], cap[24], clock[12];
+  day_label(f->dep_sched, now, day, sizeof(day));
+  term_line(f->dep_term, sub, sizeof(sub), day);
+  header(p, 100, "Departure", NULL, NULL, f->orig, sub);
+  fmt_clock(flight_dep(f), big, sizeof(big), false);
+  const char *gate = f->dep_gate[0] ? f->dep_gate : DASH;
+  if (st == ST_DEPARTED || st == ST_LANDED) {
+    detail_body(p, big, GColorBlack, "Departed", "Gate", gate, "Flight", f->number);
     return;
   }
-  int32_t diff = (est - sched) / 60;
-  if (diff == 0) {
-    snprintf(buf, n, "On time");
-  } else {
-    fmt_time(est, now, a, sizeof(a));
-    snprintf(buf, n, "Est %s %c%d", a, diff > 0 ? '+' : '-', (int)(diff > 0 ? diff : -diff));
-  }
-  FlightStatus look = diff >= 10 ? ST_DELAYED : ST_SCHEDULED;
-  *bg = status_color(look);
-  *fg = status_text_color(look);
+  was_caption(f->dep_sched, f->dep_est, f->live, cap, sizeof(cap));
+  // Boarding is an estimate (no API publishes it), so the label says so; it goes on the
+  // wider top row to fit.
+  fmt_clock(flight_dep(f) - BOARDING_LEAD, clock, sizeof(clock), true);
+  bool late = f->dep_est && f->dep_est - f->dep_sched >= DELAY_THRESHOLD;
+  detail_body(p, big, late ? accent_for_status(ST_DELAYED) : GColorBlack, cap,
+              "Est. boarding", clock, "Gate", gate);
 }
 
-static void detail_update(Layer *layer, GContext *ctx) {
+static void page_arrival(Page *p, Flight *f, FlightStatus st) {
+  char sub[24], big[12], cap[24], belt[16], wx[16];
+  term_line(f->arr_term, sub, sizeof(sub), f->city);
+  header(p, 100, "Arrival", NULL, NULL, f->dest, sub);
+  fmt_clock(flight_arr(f), big, sizeof(big), false);
+  if (st == ST_LANDED) snprintf(cap, sizeof(cap), "Landed");
+  else was_caption(f->arr_sched, f->arr_est, f->live, cap, sizeof(cap));
+  const char *gate = f->arr_gate[0] ? f->arr_gate : DASH;
+  if (f->belt[0]) {
+    snprintf(belt, sizeof(belt), "Belt %s", f->belt);
+    detail_body(p, big, GColorBlack, cap, "Gate", gate, "Bags", belt);
+  } else if (f->wx_icon != WX_NONE) {
+    snprintf(wx, sizeof(wx), "%d\xc2\xb0", f->wx_temp);
+    detail_body(p, big, GColorBlack, cap, "Gate", gate, weather_label(f->wx_icon), wx);
+  } else {
+    detail_body(p, big, GColorBlack, cap, "Gate", gate, NULL, NULL);
+  }
+}
+
+static void page_aircraft(Page *p, Flight *f) {
+  char big[12], dur[16];
+  int32_t secs = f->arr_sched - f->dep_sched;
+  fmt_duration(secs, dur, sizeof(dur));
+  header(p, 100, "Aircraft", NULL, NULL, f->aircraft[0] ? f->aircraft : "Not assigned",
+         f->reg[0] ? f->reg : f->number);
+  const char *dist = f->distance[0] ? f->distance : DASH;
+  if (f->seat[0]) {
+    detail_body(p, f->seat, GColorBlack, "Your seat", "Distance", dist, "Flight", dur);
+  } else {
+    fmt_hm(secs, big, sizeof(big));
+    detail_body(p, big, GColorBlack, "Flight time", "Distance", dist, "Flight", f->number);
+  }
+}
+
+static void flight_update(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   Theme t = theme_for(b);
-  time_t now = time(NULL);
   graphics_context_set_fill_color(ctx, GColorWhite);
   graphics_fill_rect(ctx, b, 0, GCornerNone);
   Flight *f = cur_flight();
   if (!f) return;
+  time_t now = time(NULL);
   FlightStatus st = flight_status(f, now);
-
-  char title[16], head[40], l1[40] = "", l2[40] = "", pill[32], a[20], c[20];
-  GColor bg = status_color(st), fg = status_text_color(st);
-  snprintf(pill, sizeof(pill), "%s", status_label(st));
-  bool lost = st == ST_CANCELLED || st == ST_DIVERTED;
-
+  Page p = {ctx, &t, band_for_status(st)};
   switch (s_page) {
-    case 0:
-      snprintf(title, sizeof(title), "Departure");
-      place(head, sizeof(head), f->orig, f->dep_term, f->dep_gate);
-      fmt_time(f->dep_sched, now, a, sizeof(a));
-      snprintf(l1, sizeof(l1), "Sched %s", a);
-      day_label(f->dep_sched, now, l2, sizeof(l2));
-      if (st == ST_DEPARTED || st == ST_LANDED) {
-        fmt_time(flight_dep(f), now, a, sizeof(a));
-        snprintf(pill, sizeof(pill), "Departed %s", a);
-        bg = status_color(ST_DEPARTED);
-        fg = status_text_color(ST_DEPARTED);
-      } else if (!lost) {
-        time_pill(f->dep_sched, f->dep_est, pill, sizeof(pill), &bg, &fg);
-      }
-      break;
-    case 1:
-      snprintf(title, sizeof(title), "Arrival");
-      place(head, sizeof(head), f->dest, f->arr_term, f->arr_gate);
-      fmt_time(f->arr_sched, now, a, sizeof(a));
-      snprintf(l1, sizeof(l1), "Sched %s", a);
-      if (f->belt[0]) snprintf(l2, sizeof(l2), "Bags on belt %s", f->belt);
-      if (st == ST_LANDED) {
-        fmt_time(flight_arr(f), now, a, sizeof(a));
-        snprintf(pill, sizeof(pill), "Landed %s", a);
-      } else if (!lost) {
-        time_pill(f->arr_sched, f->arr_est, pill, sizeof(pill), &bg, &fg);
-      }
-      break;
-    default:
-      snprintf(title, sizeof(title), "Aircraft");
-      snprintf(head, sizeof(head), "%s", f->aircraft[0] ? f->aircraft : "Not assigned yet");
-      if (f->reg[0] && f->seat[0]) snprintf(l1, sizeof(l1), "%s · Seat %s", f->reg, f->seat);
-      else if (f->seat[0]) snprintf(l1, sizeof(l1), "Seat %s", f->seat);
-      else snprintf(l1, sizeof(l1), "%s", f->reg);
-      fmt_duration(f->arr_sched - f->dep_sched, c, sizeof(c));
-      if (f->distance[0]) snprintf(l2, sizeof(l2), "%s · %s", f->distance, c);
-      else snprintf(l2, sizeof(l2), "%s flight", c);
-      break;
+    case 0: page_overview(&p, f, st, now); break;
+    case 1: page_departure(&p, f, st, now); break;
+    case 2: p.band = band_arrival(); page_arrival(&p, f, st); break;
+    default: p.band = band_aircraft(); page_aircraft(&p, f); break;
   }
-
-  draw_hero_plane(ctx, &t, ty(&t, -84));
-  graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
-  draw_text_c(ctx, &t, title, t.small, ty(&t, -60), 24);
-  graphics_context_set_text_color(ctx, GColorBlack);
-  draw_text_c(ctx, &t, head, t.main, ty(&t, -40), 30);
-  graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
-  draw_text_c(ctx, &t, l1, t.small, ty(&t, -8), 24);
-  draw_text_c(ctx, &t, l2, t.small, ty(&t, 12), 24);
-  draw_pill(ctx, &t, pill, ty(&t, 40), bg, fg);
-  if (s_page == 1) draw_weather_line(ctx, &t, f, ty(&t, 70), true);
-  draw_page_dots(ctx, &t, ty(&t, 100), DETAIL_PAGES, s_page);
 }
 
-static void detail_step(int dir, bool wrap) {
+static void flight_step(int dir) {
   int n = s_page + dir;
-  if (wrap) n = (n + DETAIL_PAGES) % DETAIL_PAGES;
-  if (n < 0 || n >= DETAIL_PAGES) return;
+  if (n < 0 || n >= PAGES) return;
   s_page = n;
-  layer_mark_dirty(s_detail_layer);
-  start_slide(dir);
+  start_wipe(s_last_band);
+  layer_mark_dirty(s_flight_layer);
 }
 
-static void detail_up(ClickRecognizerRef r, void *ctx) { detail_step(-1, false); }
-static void detail_down(ClickRecognizerRef r, void *ctx) { detail_step(1, false); }
-static void detail_select(ClickRecognizerRef r, void *ctx) { window_stack_pop(true); }
+static void flight_up(ClickRecognizerRef r, void *ctx) { flight_step(-1); }
+static void flight_down(ClickRecognizerRef r, void *ctx) { flight_step(1); }
+static void flight_select(ClickRecognizerRef r, void *ctx) { open_actions(); }
 
-static void detail_clicks(void *ctx) {
-  window_single_click_subscribe(BUTTON_ID_UP, detail_up);
-  window_single_click_subscribe(BUTTON_ID_DOWN, detail_down);
-  window_single_click_subscribe(BUTTON_ID_SELECT, detail_select);
-  window_long_click_subscribe(BUTTON_ID_SELECT, 500, long_select, NULL);
+static void flight_clicks(void *ctx) {
+  window_single_click_subscribe(BUTTON_ID_UP, flight_up);
+  window_single_click_subscribe(BUTTON_ID_DOWN, flight_down);
+  window_single_click_subscribe(BUTTON_ID_SELECT, flight_select);
 }
 
-static void open_details(void) {
+static void open_flight(int i) {
   if (g_count == 0) return;
+  set_cur(i);
   s_page = 0;
-  window_stack_push(s_detail_win, true);
+  window_stack_push(s_flight_win, true);
 }
-
-// ---- touch (Round 2 / Time 2) --------------------------------------------------
 
 #if TOUCH_SUPPORTED
 static void tap_cb(const Recognizer *r, RecognizerEvent ev) {
   if (ev != RecognizerEvent_Completed) return;
-  if (window_stack_get_top_window() == s_glance_win) open_details();
-  else detail_step(1, true);
+  flight_step(s_page == PAGES - 1 ? -(PAGES - 1) : 1);
 }
 
 static void swipe_cb(const Recognizer *r, RecognizerEvent ev) {
   if (ev != RecognizerEvent_Completed) return;
-  SwipeDirection d = swipe_recognizer_get_direction(r);
-  int dir = (d == SwipeDirection_Up || d == SwipeDirection_Left) ? 1 : -1;
-  if (window_stack_get_top_window() == s_glance_win) glance_step(dir);
-  else detail_step(dir, false);
+  flight_step(swipe_recognizer_get_direction(r) == SwipeDirection_Up ? 1 : -1);
 }
+#endif
 
-static void attach_touch(Window *w) {
+static void flight_load(Window *w) {
+  Layer *root = window_get_root_layer(w);
+  s_flight_layer = layer_create(layer_get_bounds(root));
+  layer_set_update_proc(s_flight_layer, flight_update);
+  layer_add_child(root, s_flight_layer);
+#if TOUCH_SUPPORTED
   window_attach_recognizer(w, tap_recognizer_create(tap_cb, NULL));
   window_attach_recognizer(
-      w, swipe_recognizer_create(swipe_cb, NULL,
-                                 SwipeDirection_Up | SwipeDirection_Down | SwipeDirection_Left));
-}
-#endif
-
-// ---- canvas windows -----------------------------------------------------------
-
-static void canvas_load(Window *w) {
-  Layer *root = window_get_root_layer(w);
-  Layer *l = layer_create(layer_get_bounds(root));
-  bool glance = w == s_glance_win;
-  layer_set_update_proc(l, glance ? glance_update : detail_update);
-  layer_add_child(root, l);
-  if (glance) s_glance_layer = l;
-  else s_detail_layer = l;
-#if TOUCH_SUPPORTED
-  attach_touch(w);
+      w, swipe_recognizer_create(swipe_cb, NULL, SwipeDirection_Up | SwipeDirection_Down));
 #endif
 }
 
-static void glance_appear(Window *w) {
-  start_sweep(0);
+static void flight_appear(Window *w) {
+  if (s_page == 0) start_wipe(GColorWhite);
 }
 
-static void canvas_unload(Window *w) {
-  if (w == s_glance_win) {
-    stop_sweep();
-    layer_destroy(s_glance_layer);
-    s_glance_layer = NULL;
-  } else {
-    stop_slide();
-    layer_destroy(s_detail_layer);
-    s_detail_layer = NULL;
-  }
+static void flight_unload(Window *w) {
+  if (s_wipe_anim) animation_unschedule(s_wipe_anim);
+  layer_destroy(s_flight_layer);
+  s_flight_layer = NULL;
 }
 
-// ---- list window ---------------------------------------------------------------
+// ---- Trips list -----------------------------------------------------------------
 
-static uint16_t list_rows(MenuLayer *m, uint16_t s, void *ctx) {
-  return g_count ? g_count : 1;
-}
+static uint16_t list_rows(MenuLayer *m, uint16_t s, void *ctx) { return g_count; }
 
 static int16_t list_height(MenuLayer *m, MenuIndex *i, void *ctx) {
-#ifdef PBL_ROUND
-  return menu_layer_is_index_selected(m, i) ? 70 : 40;
-#else
-  return 60;
-#endif
+  GRect b = layer_get_bounds(menu_layer_get_layer(m));
+  bool sel = PBL_IF_ROUND_ELSE(menu_layer_is_index_selected(m, i), true);
+  return sel ? b.size.h * 76 / 260 : b.size.h * 56 / 260;
 }
 
 static void list_draw(GContext *ctx, const Layer *cell, MenuIndex *idx, void *data) {
-  if (g_count == 0) {
-    menu_cell_basic_draw(ctx, cell, "No flights",
-                         g_syncing ? "Syncing..." : "Check phone settings", NULL);
-    return;
-  }
   Flight *f = &g_flights[idx->row];
   GRect b = layer_get_bounds(cell);
-  Theme t = theme_for(GRect(0, 0, 260, 260));
-  bool hl = menu_cell_layer_is_highlighted(cell);
-  GColor fg = hl ? GColorWhite : GColorBlack;
-  bool big = PBL_IF_ROUND_ELSE(hl, true);
+  GRect screen = layer_get_bounds(menu_layer_get_layer(s_list_menu));
+  Theme t = theme_for(screen);
+  t.c.x = b.size.w / 2;
+  t.round = false;  // the menu already keeps rows inside the circle
+  bool large = t.w >= 200;
   time_t now = time(NULL);
-  if (big) {
-    draw_route(ctx, f->orig, f->dest, t.main, b.size.w / 2, 2, 30, fg);
-    char day[16], sub[32];
-    day_label(f->dep_sched, now, day, sizeof(day));
-    snprintf(sub, sizeof(sub), "%s · %s", day, f->number);
-    graphics_context_set_text_color(ctx, fg);
-    graphics_draw_text(ctx, sub, t.small, GRect(0, 32, b.size.w, 24),
-                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+  FlightStatus st = flight_status(f, now);
+  char day[16], line[40];
+  day_label(f->dep_sched, now, day, sizeof(day));
+  if (menu_cell_layer_is_highlighted(cell)) {
+    Band band = band_for_status(st);
+    graphics_context_set_fill_color(ctx, band.bg);
+    graphics_fill_rect(ctx, b, 0, GCornerNone);
+    int y = (b.size.h - (large ? 56 : 44)) / 2;
+    draw_route(ctx, &t, f->orig, f->dest, t.large, y - 2, large ? 34 : 28, band.fg);
+    if (st == ST_DELAYED) {
+      char d[12];
+      fmt_duration(f->dep_est - f->dep_sched, d, sizeof(d));
+      snprintf(line, sizeof(line), "%s \xc2\xb7 Delayed %s", day, d);
+    } else if (st == ST_UNKNOWN) {
+      snprintf(line, sizeof(line), "%s \xc2\xb7 %s", day, f->number);
+    } else {
+      snprintf(line, sizeof(line), "%s \xc2\xb7 %s", day, status_label(st));
+    }
+    draw_text(ctx, &t, line, t.small, y + (large ? 34 : 26), 22, band.fg);
   } else {
-    draw_route(ctx, f->orig, f->dest, t.small_bold, b.size.w / 2, 8, 24, fg);
+    int y = (b.size.h - (large ? 46 : 36)) / 2;
+    draw_text(ctx, &t, day, t.small, y - 2, 22, dim_text());
+    draw_route(ctx, &t, f->orig, f->dest, t.medium, y + (large ? 14 : 11), large ? 30 : 24,
+               dim_text());
   }
 }
 
 static void list_select(MenuLayer *m, MenuIndex *i, void *ctx) {
-  if (g_count == 0) {
-    data_send(CMD_REFRESH, NULL);
-    return;
-  }
-  set_cur(i->row);
-  window_stack_push(s_glance_win, true);
+  if (g_count) open_flight(i->row);
+  else data_send(CMD_REFRESH, NULL);
 }
 
 static void list_long(MenuLayer *m, MenuIndex *i, void *ctx) {
@@ -510,9 +430,23 @@ static void list_long(MenuLayer *m, MenuIndex *i, void *ctx) {
   open_actions();
 }
 
+static void empty_update(Layer *layer, GContext *ctx) {
+  Theme t = theme_for(layer_get_bounds(layer));
+  graphics_context_set_fill_color(ctx, GColorWhite);
+  graphics_fill_rect(ctx, layer_get_bounds(layer), 0, GCornerNone);
+  draw_hero_plane(ctx, &t, Y(&t, 70));
+  draw_text(ctx, &t, "Contrail", t.large, Y(&t, 100), 34, GColorBlack);
+  const char *msg = g_syncing ? "Syncing flights\xe2\x80\xa6"
+                    : g_message[0] ? g_message
+                                   : "No upcoming flights";
+  draw_text(ctx, &t, msg, t.small_bold, Y(&t, 142), 44, GColorBlack);
+  if (!g_syncing) draw_text(ctx, &t, "Select to refresh", t.small, Y(&t, 196), 22, dim_text());
+}
+
 static void list_load(Window *w) {
   Layer *root = window_get_root_layer(w);
-  s_list_menu = menu_layer_create(layer_get_bounds(root));
+  GRect b = layer_get_bounds(root);
+  s_list_menu = menu_layer_create(b);
   menu_layer_set_callbacks(s_list_menu, NULL, (MenuLayerCallbacks){
     .get_num_rows = list_rows,
     .get_cell_height = list_height,
@@ -520,27 +454,33 @@ static void list_load(Window *w) {
     .select_click = list_select,
     .select_long_click = list_long,
   });
-  menu_layer_set_highlight_colors(s_list_menu, PBL_IF_COLOR_ELSE(GColorBlueMoon, GColorBlack),
-                                  GColorWhite);
+  menu_layer_set_highlight_colors(s_list_menu, GColorWhite, GColorBlack);
+  // With no rows the menu still delivers Select, which refreshes (see list_select).
   menu_layer_set_click_config_onto_window(s_list_menu, w);
   layer_add_child(root, menu_layer_get_layer(s_list_menu));
+  s_empty_layer = layer_create(b);
+  layer_set_update_proc(s_empty_layer, empty_update);
+  layer_add_child(root, s_empty_layer);
+  redraw_all();
 }
 
 static void list_appear(Window *w) {
-  if (g_count) menu_layer_set_selected_index(s_list_menu, MenuIndex(0, s_cur),
-                                             MenuRowAlignCenter, false);
+  redraw_all();
+  if (g_count) {
+    menu_layer_set_selected_index(s_list_menu, MenuIndex(0, s_cur), MenuRowAlignCenter, false);
+  }
 }
 
 static void list_unload(Window *w) {
   menu_layer_destroy(s_list_menu);
   s_list_menu = NULL;
+  layer_destroy(s_empty_layer);
+  s_empty_layer = NULL;
 }
 
-// ---- actions window -------------------------------------------------------------
+// ---- actions --------------------------------------------------------------------
 
-static uint16_t action_rows(MenuLayer *m, uint16_t s, void *ctx) {
-  return g_count ? 3 : 1;
-}
+static uint16_t action_rows(MenuLayer *m, uint16_t s, void *ctx) { return g_count ? 3 : 1; }
 
 static void action_draw(GContext *ctx, const Layer *cell, MenuIndex *idx, void *data) {
   char sub[32];
@@ -548,7 +488,8 @@ static void action_draw(GContext *ctx, const Layer *cell, MenuIndex *idx, void *
   switch (idx->row) {
     case 0:
       fmt_ago(g_sync_time, time(NULL), sub, sizeof(sub));
-      menu_cell_basic_draw(ctx, cell, g_syncing ? "Syncing..." : "Refresh now", sub, NULL);
+      menu_cell_basic_draw(ctx, cell, g_syncing ? "Syncing\xe2\x80\xa6" : "Refresh now", sub,
+                           NULL);
       break;
     case 1:
       menu_cell_basic_draw(ctx, cell, "Pin to timeline", f ? f->number : "", NULL);
@@ -566,9 +507,8 @@ static void action_select(MenuLayer *m, MenuIndex *i, void *ctx) {
     case 1: if (f) data_send(CMD_PIN, f->id); break;
     default:
       if (f) data_send(CMD_HIDE, f->id);
-      // The hidden flight's screens are now stale: go back to the list.
-      window_stack_remove(s_detail_win, false);
-      window_stack_remove(s_glance_win, false);
+      // The hidden flight's pages are stale now: go back to Trips.
+      window_stack_remove(s_flight_win, false);
       break;
   }
   window_stack_pop(true);
@@ -583,7 +523,7 @@ static void action_load(Window *w) {
     .select_click = action_select,
   });
   menu_layer_set_highlight_colors(s_action_menu,
-                                  PBL_IF_COLOR_ELSE(GColorBlueMoon, GColorBlack), GColorWhite);
+                                  PBL_IF_COLOR_ELSE(GColorCobaltBlue, GColorBlack), GColorWhite);
   menu_layer_set_click_config_onto_window(s_action_menu, w);
   layer_add_child(root, menu_layer_get_layer(s_action_menu));
 }
@@ -593,15 +533,13 @@ static void action_unload(Window *w) {
   s_action_menu = NULL;
 }
 
-static void open_actions(void) {
-  window_stack_push(s_action_win, true);
-}
+static void open_actions(void) { window_stack_push(s_action_win, true); }
 
 // ---- app lifecycle --------------------------------------------------------------
 
 static void tick(struct tm *t, TimeUnits changed) {
-  if (s_glance_layer) layer_mark_dirty(s_glance_layer);
-  if (s_detail_layer) layer_mark_dirty(s_detail_layer);
+  if (s_flight_layer) layer_mark_dirty(s_flight_layer);
+  if (s_list_menu) menu_layer_reload_data(s_list_menu);
   // The phone decides whether live data is due; this just keeps it ticking.
   if (t->tm_min % 10 == 0) data_send(CMD_REFRESH, NULL);
 }
@@ -618,26 +556,23 @@ static void init(void) {
   data_init(on_data_changed);
   set_cur(data_next_index(time(NULL)));
 
-  // Opened from a timeline pin: jump to that flight.
-  if (launch_reason() == APP_LAUNCH_TIMELINE_ACTION) {
-    int i = data_index_for_hash(launch_get_args());
-    if (i >= 0) set_cur(i);
-  }
-
   s_list_win = make_window((WindowHandlers){.load = list_load, .appear = list_appear,
                                             .unload = list_unload}, NULL);
-  s_glance_win = make_window((WindowHandlers){.load = canvas_load, .appear = glance_appear,
-                                              .unload = canvas_unload},
-                             glance_clicks);
-  s_detail_win = make_window((WindowHandlers){.load = canvas_load, .unload = canvas_unload},
-                             detail_clicks);
+  s_flight_win = make_window((WindowHandlers){.load = flight_load, .appear = flight_appear,
+                                              .unload = flight_unload},
+                             flight_clicks);
   s_action_win = make_window((WindowHandlers){.load = action_load, .unload = action_unload},
                              NULL);
-
   window_stack_push(s_list_win, false);
-  window_stack_push(s_glance_win, false);
 
-  if (launch_reason() == APP_LAUNCH_WAKEUP) vibes_short_pulse();
+  // Opened from a timeline pin or a pre-departure wakeup: go straight to that flight.
+  if (launch_reason() == APP_LAUNCH_TIMELINE_ACTION) {
+    int i = data_index_for_hash(launch_get_args());
+    if (i >= 0) open_flight(i);
+  } else if (launch_reason() == APP_LAUNCH_WAKEUP && g_count) {
+    vibes_short_pulse();
+    open_flight(data_next_index(time(NULL)));
+  }
 #if TOUCH_SUPPORTED
   app_touch_navigation_enable(true);
 #endif
@@ -647,10 +582,8 @@ static void init(void) {
 static void deinit(void) {
   tick_timer_service_unsubscribe();
   data_deinit();
-  draw_deinit();
   window_destroy(s_action_win);
-  window_destroy(s_detail_win);
-  window_destroy(s_glance_win);
+  window_destroy(s_flight_win);
   window_destroy(s_list_win);
 }
 
